@@ -1,64 +1,35 @@
-# -*- coding: utf-8 -*-
-"""
-scaffold_intervention.py  –  ScaffoldTuner
-
-For a given parent molecule (SMILES) and a desired descriptor change
-(target, delta), this module proposes modified candidate structures by:
-
-    1. Extracting the Murcko scaffold and R-group sites
-    2. Substituting each of the 25 R-groups from the unified pool
-       at every scaffold attachment point
-    3. Recalculating whole-molecule descriptors with RDKit
-    4. Retaining only candidates where actual_delta == requested_delta
-    5. Optionally enforcing that no other descriptor changes (strict=True)
-
-The unified R-group pool contains 25 literature-informed fragments
-(rgroup_pool.R_GROUP_SMILES).  No descriptor-specific sub-pool is used.
-
-AR -1 (remove_ar) is not supported in the current scaffold-retaining
-workflow and raises NotImplementedError.
-"""
-
+"""Enumerate scaffold-preserving single-site edits, then select exact deltas."""
 from __future__ import annotations
 
 import random
-from typing import Optional
+from collections.abc import Mapping
 
 from rdkit import Chem, DataStructs
-from rdkit.Chem import Descriptors, Lipinski, rdRGroupDecomposition
-from rdkit.Chem import rdMolDescriptors
+from rdkit.Chem import Descriptors, Lipinski, rdFingerprintGenerator
 from rdkit.Chem.Scaffolds import MurckoScaffold
 
-from .rgroup_pool import R_GROUP_SMILES
+from ._chemistry import (
+    _integer, _parent, _scaffold, _boundaries, _pool, _can_replace_h,
+    _edit, _edited_rgroup, _assigned_stereo_counts, _stereo_summary,
+    normalize_fragment_smiles,
+)
+# Keep previous module-level inspection helpers available to existing notebooks.
+from ._rgroups import (
+    make_murcko_core_with_rlabels, get_r_labels, get_original_rgroups,
+    extract_rgroups_for_smiles, _rgroup_sub_substitutions,
+)
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Descriptor helpers
-# ──────────────────────────────────────────────────────────────────────────────
-
-DESCRIPTOR_NAMES = [
-    "NumHAcceptors",
-    "NumHDonors",
-    "NumAromaticRings",
-    "NumRotatableBonds",
-    "NumHeteroatoms",
-]
-
-_DESC_INDEX: dict[str, int] = {
-    "HBA":  0,
-    "HBD":  1,
-    "AR":   2,
-    "RotB": 3,
-    "HA":   4,
+# Keep one descriptor definition and a stable feature-vector order.
+_DESCRIPTORS = {
+    "HBA": Lipinski.NumHAcceptors,
+    "HBD": Lipinski.NumHDonors,
+    "AR": Descriptors.NumAromaticRings,
+    "RotB": Descriptors.NumRotatableBonds,
+    "HA": Descriptors.NumHeteroatoms,
 }
-
-_SUPPORTED: set[tuple[str, int]] = {
-    ("HBD", +1), ("HBD", -1),
-    ("HBA", +1), ("HBA", -1),
-    ("AR",  +1),
-    ("RotB",+1), ("RotB",-1),
-    ("HA",  +1), ("HA",  -1),
-}
+DESCRIPTOR_NAMES = ["NumHAcceptors", "NumHDonors", "NumAromaticRings",
+                    "NumRotatableBonds", "NumHeteroatoms"]
+_DESC_INDEX = {name: i for i, name in enumerate(_DESCRIPTORS)}
 
 # Legacy mode strings for backward compatibility
 _MODE_MAP: dict[str, tuple[str, int]] = {
@@ -76,585 +47,306 @@ _MODE_MAP: dict[str, tuple[str, int]] = {
 
 def count_features(mol: Chem.Mol) -> tuple[int, ...]:
     """Return (HBA, HBD, NumAromaticRings, NumRotatableBonds, NumHeteroatoms)."""
-    return (
-        Lipinski.NumHAcceptors(mol),
-        Lipinski.NumHDonors(mol),
-        Descriptors.NumAromaticRings(mol),
-        Descriptors.NumRotatableBonds(mol),
-        Descriptors.NumHeteroatoms(mol),
-    )
+    return tuple(count(mol) for count in _DESCRIPTORS.values())
+
+_FPGEN = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048, includeChirality=True)
+_ALIASES = {**{k: k for k in _DESC_INDEX}, **dict(zip(DESCRIPTOR_NAMES, _DESC_INDEX))}
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Scaffold and R-group extraction
-# ──────────────────────────────────────────────────────────────────────────────
+def _descriptor(name):
+    if not isinstance(name, str) or name not in _ALIASES:
+        raise ValueError(f"Unknown descriptor {name!r}. Use {list(_DESC_INDEX)} or {DESCRIPTOR_NAMES}.")
+    return _ALIASES[name]
 
-def make_murcko_core_with_rlabels(
-    parent_smiles: str,
-    max_cuts: Optional[int] = None,
-) -> tuple[Chem.Mol, Chem.Mol, Chem.Mol]:
+
+def generate_candidates(parent_smiles, *, max_cuts=None, shuffle_sites=False,
+                        random_seed=None, rgroup_pool=None, tiers=(1, 2, 3),
+                        return_stats=False):
+    """Enumerate unique valid core-preserving structures before descriptor filtering.
+
+    Tier 1: replace one existing single-attachment R-group.
+    Tier 2: replace one C-bound H within an existing R-group with a fragment.
+    Tier 3: replace one C/N/O/S-bound H on the parent core with a fragment.
+    At heteroatom-H sites in Tier 3, only carbon-root fragments are tried.
+    Each candidate is a single edit of the original parent (no iterative edits).
+    max_cuts caps attachment sites (existing R-groups or new core-H sites), not
+    the number of carbon positions within a selected existing R-group.
+    Set tiers=(1,) or (1, 2) for ablation. Return all unique valid candidates;
+    return_stats=True returns (records, counters). Counters are attempts, not
+    measured wall-clock time. No descriptor target is used during enumeration.
     """
-    Extract the Murcko scaffold and label each scaffold–sidechain boundary
-    bond with a dummy atom [*:N].
-
-    Returns (parent_mol, scaffold_mol, core_with_attachment_labels).
-    """
-    parent_mol = Chem.MolFromSmiles(parent_smiles)
-    if parent_mol is None:
-        raise ValueError("Invalid parent SMILES.")
-
-    scaffold_mol = MurckoScaffold.GetScaffoldForMol(parent_mol)
-    if scaffold_mol is None:
-        raise ValueError("Failed to generate Murcko scaffold.")
-
-    matches = parent_mol.GetSubstructMatches(scaffold_mol)
-    if not matches:
-        raise ValueError("Murcko scaffold did not match the parent molecule.")
-
-    match = matches[0]
-    core_atom_idxs = set(match)
-    parent_to_core = {p: c for c, p in enumerate(match)}
-
-    boundary_bonds = [
-        b for b in parent_mol.GetBonds()
-        if (b.GetBeginAtomIdx() in core_atom_idxs) ^ (b.GetEndAtomIdx() in core_atom_idxs)
-    ]
     if max_cuts is not None:
-        boundary_bonds = boundary_bonds[:max_cuts]
-
-    rw_core = Chem.RWMol(scaffold_mol)
-    for rlabel, bond in enumerate(boundary_bonds, start=1):
-        a1, a2 = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
-        core_parent_idx = a1 if a1 in core_atom_idxs else a2
-        core_idx = parent_to_core[core_parent_idx]
-        dummy = Chem.Atom(0)
-        dummy.SetAtomMapNum(rlabel)
-        dummy_idx = rw_core.AddAtom(dummy)
-        rw_core.AddBond(core_idx, dummy_idx, bond.GetBondType())
-
-    core_with_labels = rw_core.GetMol()
-    Chem.SanitizeMol(core_with_labels)
-    return parent_mol, scaffold_mol, core_with_labels
-
-
-def get_r_labels(core_mol: Chem.Mol) -> list[int]:
-    """Return sorted attachment-site map numbers from the labeled core."""
-    return sorted({
-        atom.GetAtomMapNum()
-        for atom in core_mol.GetAtoms()
-        if atom.GetAtomicNum() == 0 and atom.GetAtomMapNum() > 0
-    })
-
-
-def get_original_rgroups(
-    parent_smiles: str,
-    core_with_labels: Chem.Mol,
-) -> dict[str, str]:
-    """Return {"R1": SMILES, "R2": SMILES, ...} for each attachment site."""
-    parent_mol = Chem.MolFromSmiles(parent_smiles)
-    if parent_mol is None:
-        raise ValueError("Invalid parent SMILES.")
-
-    params = rdRGroupDecomposition.RGroupDecompositionParameters()
-    params.labels = rdRGroupDecomposition.RGroupLabels.AtomMapLabels
-    params.rgroupLabelling = rdRGroupDecomposition.RGroupLabelling.AtomMap
-    params.onlyMatchAtRGroups = True
-
-    rgd = rdRGroupDecomposition.RGroupDecomposition(core_with_labels, params)
-    if rgd.Add(parent_mol) < 0:
-        raise ValueError("RGroupDecomposition.Add() failed.")
-    if not rgd.Process():
-        raise RuntimeError("RGroupDecomposition.Process() failed.")
-
-    rows = rgd.GetRGroupsAsRows()
-    if not rows:
-        raise RuntimeError("No R-group decomposition result.")
-
-    return {
-        key: Chem.MolToSmiles(mol)
-        for key, mol in rows[0].items()
-        if key != "Core" and mol is not None
-    }
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Fragment attachment
-# ──────────────────────────────────────────────────────────────────────────────
-
-def _get_dummy_info(
-    mol: Chem.Mol, map_num: int
-) -> tuple[int, int, Chem.rdchem.BondType]:
-    for atom in mol.GetAtoms():
-        if atom.GetAtomicNum() == 0 and atom.GetAtomMapNum() == map_num:
-            nbr = atom.GetNeighbors()[0]
-            bond = mol.GetBondBetweenAtoms(atom.GetIdx(), nbr.GetIdx())
-            return atom.GetIdx(), nbr.GetIdx(), bond.GetBondType()
-    raise ValueError(f"Dummy atom [*:{map_num}] not found.")
-
-
-def _attach_fragment(
-    scaffold_mol: Chem.Mol,
-    fragment_mol: Chem.Mol,
-    map_num: int,
-) -> Chem.Mol:
-    """Join scaffold and fragment at [*:map_num] and return the product."""
-    s_dummy, s_nbr, s_bond = _get_dummy_info(scaffold_mol, map_num)
-    f_dummy, f_nbr, _      = _get_dummy_info(fragment_mol, map_num)
-    offset = scaffold_mol.GetNumAtoms()
-    emol = Chem.EditableMol(Chem.CombineMols(scaffold_mol, fragment_mol))
-    emol.AddBond(s_nbr, f_nbr + offset, order=s_bond)
-    for idx in sorted([s_dummy, f_dummy + offset], reverse=True):
-        emol.RemoveAtom(idx)
-    mol = emol.GetMol()
-    Chem.SanitizeMol(mol)
-    return mol
-
-
-def _build_molecule(scaffold_smiles: str, rgroups: dict[str, str]) -> Chem.Mol:
-    """Attach all R-groups to the scaffold in ascending site-number order."""
-    mol = Chem.MolFromSmiles(scaffold_smiles)
-    if mol is None:
-        raise ValueError("Invalid scaffold SMILES.")
-    for site in sorted(rgroups, key=lambda x: int(x[1:])):
-        frag = Chem.MolFromSmiles(rgroups[site])
-        if frag is None:
-            raise ValueError(f"Invalid fragment SMILES: {rgroups[site]}")
-        mol = _attach_fragment(mol, frag, int(site[1:]))
-    return mol
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Fragment normalization and pool utilities
-# ──────────────────────────────────────────────────────────────────────────────
-
-def normalize_fragment_smiles(smi: str) -> str:
-    """Canonicalize a fragment SMILES; normalize the attachment dummy to [*:1]."""
-    mol = Chem.MolFromSmiles(smi)
-    if mol is None:
-        return smi
-    for atom in mol.GetAtoms():
-        if atom.GetAtomicNum() == 0:
-            atom.SetAtomMapNum(1)
-    return Chem.MolToSmiles(mol)
-
-
-def _adapt_to_site(pool_smi: str, map_num: int) -> str:
-    """Replace the [*:1] dummy in a pool SMILES with [*:map_num]."""
-    mol = Chem.MolFromSmiles(pool_smi)
-    if mol is None:
-        raise ValueError(f"Invalid pool SMILES: {pool_smi}")
-    for atom in mol.GetAtoms():
-        if atom.GetAtomicNum() == 0:
-            atom.SetAtomMapNum(map_num)
-    return Chem.MolToSmiles(mol)
-
-
-def _rgroup_sub_substitutions(
-    rgroup_smi: str,
-    pool: tuple[str, ...],
-) -> list[str]:
-    """
-    Generate R-group variants by grafting each pool entry onto every
-    carbon within the R-group that carries at least one implicit hydrogen.
-
-    This enables modifications *inside* an existing R-group side-chain
-    (e.g. -CH2- → -CH(pyrrolyl)-) rather than replacing the entire
-    R-group.  The attachment-point dummy atom ([*:N] with any map number)
-    is preserved unchanged in all returned SMILES.
-
-    Returns a list of unique canonical SMILES for the modified R-groups.
-    The map number on the attachment dummy is whatever was in rgroup_smi.
-    """
-    mol = Chem.MolFromSmiles(rgroup_smi)
-    if mol is None:
-        return []
-
-    # Find the attachment-point dummy and its map number
-    attachment_map = None
-    for atom in mol.GetAtoms():
-        if atom.GetAtomicNum() == 0:
-            attachment_map = atom.GetAtomMapNum()
-            break
-
-    seen: set[str] = set()
-    results: list[str] = []
-
-    for carbon in mol.GetAtoms():
-        # Only substitute at carbons that have at least one implicit H
-        if carbon.GetAtomicNum() != 6 or carbon.GetTotalNumHs() < 1:
-            continue
-        carbon_idx = carbon.GetIdx()
-
-        for pool_smi in pool:
-            pool_mol = Chem.MolFromSmiles(pool_smi)
-            if pool_mol is None:
-                continue
-
-            # Find dummy and its neighbor in the pool fragment
-            pool_dummy_idx = None
-            for a in pool_mol.GetAtoms():
-                if a.GetAtomicNum() == 0:
-                    pool_dummy_idx = a.GetIdx()
-                    break
-            if pool_dummy_idx is None:
-                continue
-
-            pool_nbr_idx = pool_mol.GetAtomWithIdx(pool_dummy_idx).GetNeighbors()[0].GetIdx()
-
+        max_cuts = _integer(max_cuts, "max_cuts", 0)
+    if random_seed is not None:
+        random_seed = _integer(random_seed, "random_seed")
+    tiers = tuple(dict.fromkeys(_integer(t, "tier") for t in tiers))
+    if not tiers or not set(tiers) <= {1, 2, 3}:
+        raise ValueError("tiers must be a nonempty subset of (1, 2, 3).")
+    fragments = _pool(rgroup_pool)
+    parent = _parent(parent_smiles)
+    core, core_ids = _scaffold(parent)
+    parent_smi = Chem.MolToSmiles(parent)
+    core_smi = Chem.MolToSmiles(core)
+    pfeat = count_features(parent)
+    pfp = _FPGEN.GetFingerprint(parent)
+    stats = dict(sites_available=0, sites_evaluated=0, attempted=0,
+                 rejected=0, unchanged=0, duplicate=0, unique_valid=0,
+                 attempted_by_tier={t: 0 for t in tiers},
+                 unique_valid_by_tier={t: 0 for t in tiers}, status="ok")
+    records = []
+    if not core_ids:
+        stats["status"] = "no_murcko_scaffold"
+        return (records, stats) if return_stats else records
+    sites = []
+    if 1 in tiers or 2 in tiers:
+        sites = [(f"R{i}", a, root, side)
+                 for i, (a, root, side, _) in enumerate(_boundaries(parent, core_ids), 1)]
+    if 3 in tiers:
+        sites += [(f"H{i+1}", i, None, frozenset()) for i in sorted(core_ids)
+                  if parent.GetAtomWithIdx(i).GetAtomicNum() in (6, 7, 8, 16)
+                  and _can_replace_h(parent.GetAtomWithIdx(i))]
+    stats["sites_available"] = len(sites)
+    if shuffle_sites:
+        random.Random(random_seed).shuffle(sites)
+    if max_cuts is not None:
+        sites = sites[:max_cuts]
+    stats["sites_evaluated"] = len(sites)
+    if not sites:
+        stats["status"] = "no_eligible_sites"
+    seen = set()
+    for site, anchor, root, side in sites:
+        original_fragment = None
+        if root is not None:
             try:
-                from rdkit.Chem import RWMol
-                combined = RWMol(Chem.CombineMols(mol, pool_mol))
-                offset = mol.GetNumAtoms()
-                # Bond: carbon in rgroup → neighbor of dummy in pool
-                combined.AddBond(
-                    carbon_idx,
-                    pool_nbr_idx + offset,
-                    Chem.rdchem.BondType.SINGLE,
-                )
-                # Remove the pool's dummy atom (now connected through its neighbor)
-                combined.RemoveAtom(pool_dummy_idx + offset)
-                Chem.SanitizeMol(combined)
-                smi = Chem.MolToSmiles(combined.GetMol())
-                if smi not in seen:
-                    seen.add(smi)
-                    results.append(smi)
-            except Exception:
-                continue
+                original_fragment = normalize_fragment_smiles(_edited_rgroup(parent, anchor, root))
+            except (ValueError, RuntimeError, StopIteration):
+                # Provenance remains recoverable from the canonical parent and
+                # edit indices; metadata extraction must not drop valid edits.
+                pass
+        operations = []
+        if root is None:
+            operations.append((3, anchor, frozenset(), True, None))
+        else:
+            if 1 in tiers:
+                operations.append((1, anchor, side, False, root))
+            if 2 in tiers:
+                operations.extend((2, i, frozenset(), True, None) for i in sorted(side)
+                                  if parent.GetAtomWithIdx(i).GetAtomicNum() == 6 and _can_replace_h(parent.GetAtomWithIdx(i)))
+        for tier, edit_atom, removed, replace_h, replacement_root in operations:
+            removed_heavy = sum(parent.GetAtomWithIdx(i).GetAtomicNum() > 1 for i in removed)
+            removed_bonds = sum(b.GetBeginAtomIdx() in removed or b.GetEndAtomIdx() in removed
+                                for b in parent.GetBonds())
+            for pool_smi, frag, dummy, nbr in fragments:
+                # Conservative rule for new N/O/S-H sites: allow C-root
+                # fragments (e.g. N-alkylation), not N-halogen/N-O/N-N grafts.
+                # This is a heuristic, not a synthesis-validity guarantee.
+                if (tier == 3 and parent.GetAtomWithIdx(edit_atom).GetAtomicNum() != 6
+                        and frag.GetAtomWithIdx(nbr).GetAtomicNum() != 6):
+                    continue
+                stats["attempted"] += 1
+                stats["attempted_by_tier"][tier] += 1
+                product = _edit(parent, edit_atom, removed, frag, dummy, nbr, replace_h, replacement_root)
+                if product is None or not product.HasSubstructMatch(core):
+                    stats["rejected"] += 1
+                    continue
+                smi = Chem.MolToSmiles(product, isomericSmiles=True)
+                if smi == parent_smi:
+                    stats["unchanged"] += 1
+                    continue
+                if smi in seen:
+                    stats["duplicate"] += 1
+                    continue
+                # Use the final serializable molecule for descriptor values.
+                final = Chem.MolFromSmiles(smi)
+                if (final is None or not final.HasSubstructMatch(core)
+                        or _assigned_stereo_counts(final) != _assigned_stereo_counts(product)):
+                    stats["rejected"] += 1
+                    continue
+                gfeat = count_features(final)
+                added_heavy = frag.GetNumHeavyAtoms()
+                # The pool dummy bond is replaced by a parent-fragment bond.
+                added_bonds = frag.GetNumBonds()
+                try:
+                    to_fragment = (normalize_fragment_smiles(_edited_rgroup(product, anchor, root))
+                                   if tier == 2 else pool_smi)
+                except (ValueError, RuntimeError, StopIteration):
+                    stats["rejected"] += 1
+                    continue
+                seen.add(smi)
+                gen_core_smi = Chem.MolToSmiles(MurckoScaffold.GetScaffoldForMol(final))
+                stats["unique_valid_by_tier"][tier] += 1
+                records.append(dict(
+                    parent_smiles=parent_smi, generated_smiles=smi,
+                    site=site, tier=tier, edit_type={1:"rgroup_replacement",2:"rgroup_h_substitution",3:"core_h_substitution"}[tier],
+                    edit_atom_index=edit_atom, scaffold_anchor_index=anchor,
+                    from_fragment=original_fragment, to_fragment=to_fragment, pool_fragment=pool_smi,
+                    removed_parent_atom_indices=sorted(removed),
+                    parent_scaffold_smiles=core_smi, generated_murcko_scaffold=gen_core_smi,
+                    scaffold_preserved=True, specified_stereo_preserved=True,
+                    exact_murcko_match=core_smi == gen_core_smi,
+                    parent_features=pfeat, generated_features=gfeat,
+                    descriptor_deltas={k: gfeat[i]-pfeat[i] for k, i in _DESC_INDEX.items()},
+                    heavy_atoms_added=added_heavy, heavy_atoms_removed=removed_heavy,
+                    bonds_added=added_bonds, bonds_removed=removed_bonds,
+                    edit_size=added_heavy+removed_heavy+added_bonds+removed_bonds,
+                    parent_similarity=DataStructs.TanimotoSimilarity(pfp, _FPGEN.GetFingerprint(final)),
+                    generation_rank=len(records)+1, attempt_index=stats["attempted"],
+                    **_stereo_summary(final),
+                ))
+    stats["unique_valid"] = len(records)
+    if not records and stats["status"] == "ok":
+        stats["status"] = "no_valid_edits"
+    return (records, stats) if return_stats else records
 
-    return results
+def _changes(mapping, name):
+    if mapping is None:
+        return {}
+    if not isinstance(mapping, Mapping):
+        raise ValueError(f"{name} must be a descriptor-to-integer mapping.")
+    result = {}
+    for key, value in mapping.items():
+        key = _descriptor(key)
+        value = _integer(value, f"{name}[{key}]")
+        if key in result and result[key] != value:
+            raise ValueError(f"Conflicting values for {key}.")
+        result[key] = value
+    return result
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Public utility: R-group extraction (shared with evaluation scripts)
-# ──────────────────────────────────────────────────────────────────────────────
-
-def extract_rgroups_for_smiles(
-    parent_smiles: str,
-    max_cuts: Optional[int] = None,
-) -> list[str] | None:
-    """
-    Extract and normalize the R-group SMILES for a parent molecule.
-
-    Returns a list of normalized R-group SMILES (attachment dummy = [*:1]),
-    or None if extraction fails for any reason.
-    """
-    try:
-        _, _, core = make_murcko_core_with_rlabels(parent_smiles, max_cuts=max_cuts)
-        rgroups    = get_original_rgroups(parent_smiles, core)
-    except Exception:
-        return None
-    if not rgroups:
-        return None
-    return [normalize_fragment_smiles(smi) for smi in rgroups.values()]
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Ranking and diversity selection
-# ──────────────────────────────────────────────────────────────────────────────
-
-def _collateral_change(
-    parent_feats: tuple[int, ...],
-    gen_feats: tuple[int, ...],
-    target_idx: int,
-) -> int:
-    """Sum of |Δ| for all non-target descriptors."""
-    return sum(
-        abs(gen_feats[i] - parent_feats[i])
-        for i in range(len(parent_feats))
-        if i != target_idx
-    )
+def _resolve(target, delta, mode, descriptor_changes, constraints, strict):
+    if descriptor_changes is not None:
+        if target is not None or delta is not None or mode is not None:
+            raise ValueError("Use descriptor_changes OR target/delta OR mode, not both.")
+        requested = _changes(descriptor_changes, "descriptor_changes")
+    elif mode is not None and target is None:
+        if mode == "remove_ar":
+            raise NotImplementedError("Aromatic-ring removal is incompatible with this core-retaining workflow.")
+        if mode not in _MODE_MAP or delta is not None:
+            raise ValueError("Use a supported legacy mode without a separate delta.")
+        target, delta = _MODE_MAP[mode]
+        requested = {target: delta}
+    else:
+        if target is None or delta is None or mode is not None:
+            raise ValueError("Specify target and delta, descriptor_changes, or a legacy mode.")
+        requested = {_descriptor(target): _integer(delta, "delta")}
+    for key, val in _changes(constraints, "constraints").items():
+        if key in requested and requested[key] != val:
+            raise ValueError(f"Conflicting requested change for {key}.")
+        requested[key] = val
+    if not any(requested.values()):
+        raise ValueError("At least one requested descriptor change must be nonzero.")
+    if requested.get("AR", 0) < 0:
+        raise NotImplementedError("Aromatic-ring removal is incompatible with this core-retaining workflow.")
+    effective = dict(requested)
+    if strict:
+        for key in _DESC_INDEX:
+            effective.setdefault(key, 0)
+    return requested, effective
 
 
-def _maxmin_select(
-    candidates: list[dict],
-    n: int,
-    fp_radius: int = 2,
-    fp_bits: int = 2048,
-) -> list[dict]:
-    """
-    Select up to *n* structurally diverse candidates using MaxMin on
-    Morgan fingerprints.  Applied after all filtering and ranking.
-    """
+def _maxmin_select(candidates, n):
+    if n == 0:
+        return []
     if len(candidates) <= n:
         return candidates
-
-    fps, valid_indices = [], []
-    for idx, rec in enumerate(candidates):
-        mol = Chem.MolFromSmiles(rec["generated_smiles"])
-        if mol is not None:
-            fps.append(rdMolDescriptors.GetMorganFingerprintAsBitVect(
-                mol, fp_radius, nBits=fp_bits
-            ))
-            valid_indices.append(idx)
-
-    if not valid_indices:
-        return candidates[:n]
-
-    selected_vi = [0]
-    remaining_vi = list(range(1, len(valid_indices)))
-    while len(selected_vi) < n and remaining_vi:
-        best_vi, best_min_dist = None, -1.0
-        for vi in remaining_vi:
-            min_dist = min(
-                1.0 - DataStructs.TanimotoSimilarity(fps[vi], fps[sel])
-                for sel in selected_vi
-            )
-            if min_dist > best_min_dist:
-                best_min_dist, best_vi = min_dist, vi
-        if best_vi is None:
-            break
-        selected_vi.append(best_vi)
-        remaining_vi.remove(best_vi)
-
-    return [candidates[valid_indices[vi]] for vi in selected_vi]
+    fps = [_FPGEN.GetFingerprint(Chem.MolFromSmiles(r["generated_smiles"])) for r in candidates]
+    selected, remaining = [0], list(range(1, len(candidates)))
+    distances = [1-v for v in DataStructs.BulkTanimotoSimilarity(fps[0], fps)]
+    while len(selected) < n and remaining:
+        best = max(remaining, key=lambda i: distances[i])
+        remaining.remove(best)
+        selected.append(best)
+        sims = DataStructs.BulkTanimotoSimilarity(fps[best], fps)
+        for i in remaining:
+            distances[i] = min(distances[i], 1-sims[i])
+    return [candidates[i] for i in selected]
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Main API
-# ──────────────────────────────────────────────────────────────────────────────
+def select_candidates(candidates, target=None, delta=None, mode=None, *,
+                      descriptor_changes=None, constraints=None, strict=False,
+                      max_candidates=10, diversity=False, rank_descriptors=None):
+    """Filter/rank the raw records from generate_candidates; reusable per task.
 
-def propose_structures(
-    parent_smiles: str,
-    target: Optional[str] = None,
-    delta: Optional[int] = None,
-    mode: Optional[str] = None,       # legacy mode string
-    max_cuts: Optional[int] = None,
-    max_candidates: int = 10,
-    shuffle_sites: bool = False,
-    random_seed: Optional[int] = None,
-    strict: bool = False,
-    diversity: bool = False,
-) -> list[dict]:
+    strict fixes all unspecified descriptors to zero change. Explicit requests
+    (including multiple nonzero changes) take precedence. rank_descriptors
+    optionally selects the unspecified descriptors contributing to ranking.
+    The default ranks by total collateral change, edit size, parent similarity,
+    then generation order. MaxMin is an optional alternative selection step.
     """
-    Propose candidate structures in which one molecular descriptor changes
-    by exactly *delta* units.
+    requested, effective = _resolve(target, delta, mode, descriptor_changes, constraints, strict)
+    if max_candidates is not None:
+        max_candidates = _integer(max_candidates, "max_candidates", 0)
+    if rank_descriptors is None:
+        ranked_on = [k for k in _DESC_INDEX if k not in requested]
+    else:
+        if isinstance(rank_descriptors, str):
+            raise ValueError("rank_descriptors must be an iterable of descriptor names.")
+        ranked_on = list(dict.fromkeys(_descriptor(k) for k in rank_descriptors))
+        if any(k in requested for k in ranked_on):
+            raise ValueError("rank_descriptors must contain only unspecified descriptors.")
+    if max_candidates == 0:
+        return []
+    # Legacy scalar fields refer to the explicitly supplied target, or the
+    # first nonzero descriptor in a multi-target request. All constraints are
+    # always represented in requested_changes and effective_constraints.
+    primary = _descriptor(target) if target is not None else next(k for k, v in requested.items() if v)
+    result = []
+    for r in candidates:
+        changes = r["descriptor_deltas"]
+        if any(changes[k] != v for k, v in effective.items()):
+            continue
+        record = dict(r)
+        record.update(target_descriptor=primary, requested_delta=requested[primary], actual_delta=changes[primary],
+                      requested_changes=dict(requested), effective_constraints=dict(effective),
+                      collateral_change=sum(abs(changes[k]) for k in _DESC_INDEX if k not in requested),
+                      ranking_collateral_change=sum(abs(changes[k]) for k in ranked_on))
+        result.append(record)
+    result.sort(key=lambda r: (r["ranking_collateral_change"], r["edit_size"], -r["parent_similarity"], r["generation_rank"]))
+    if max_candidates is None:
+        return result
+    return _maxmin_select(result, max_candidates) if diversity else result[:max_candidates]
 
-    All 25 R-groups from the unified pool (rgroup_pool.R_GROUP_SMILES) are
-    evaluated at every scaffold attachment site.  Candidates are accepted
-    only when the whole-molecule RDKit descriptor satisfies:
 
-        actual_delta == requested_delta
+def propose_structures(parent_smiles, target=None, delta=None, mode=None,
+                       max_cuts=None, max_candidates=10, shuffle_sites=False,
+                       random_seed=None, strict=False, diversity=False, *,
+                       constraints=None, descriptor_changes=None, rank_descriptors=None,
+                       rgroup_pool=None, tiers=(1, 2, 3)):
+    """Propose single-site edits satisfying exact whole-molecule descriptor changes.
 
-    Parameters
-    ----------
-    parent_smiles  : SMILES of the parent molecule
-    target         : descriptor to change — HBD, HBA, AR, RotB, or HA
-    delta          : requested change — +1 or -1 (AR supports +1 only)
-    mode           : legacy mode string, e.g. "add_hba" (overrides target/delta)
-    max_cuts       : maximum number of R-group sites to edit (None = all)
-    max_candidates : maximum number of candidates to return
-    shuffle_sites  : randomize site evaluation order (requires random_seed)
-    random_seed    : seed for reproducibility
-    strict         : if True, only return candidates where no non-target
-                     descriptor changes
-    diversity      : if True, apply MaxMin diversity selection on the
-                     final candidate set
-
-    Returns
-    -------
-    List of dicts, each with:
-        parent_smiles, generated_smiles,
-        target_descriptor, requested_delta, actual_delta,
-        site, to_fragment,
-        parent_scaffold_smiles, generated_murcko_scaffold,
-        scaffold_preserved, collateral_change,
-        parent_features, generated_features
+    Backward compatible with target/delta and legacy mode. New keyword options:
+    constraints={"HBA": 0}, descriptor_changes={"HBD": 1, "HBA": 0},
+    rank_descriptors, rgroup_pool, tiers. All integer deltas are accepted
+    except negative aromatic-ring changes. Unreachable requests return [].
+    max_candidates=None returns all matching unique candidates.
     """
-    # ── resolve target / delta ────────────────────────────────────────────────
-    if mode is not None and target is None:
-        if mode == "remove_ar":
-            raise NotImplementedError(
-                "Aromatic-ring removal is reserved for future workflow backends "
-                "and is not supported in the current scaffold-retaining implementation."
-            )
-        if mode not in _MODE_MAP:
-            raise ValueError(
-                f"Unknown mode '{mode}'. "
-                f"Supported modes: {sorted(_MODE_MAP.keys())}."
-            )
-        target, delta = _MODE_MAP[mode]
-
-    if target is None or delta is None:
-        raise ValueError(
-            "Specify target+delta (e.g. target='HBA', delta=1) "
-            "or a legacy mode string (e.g. mode='add_hba')."
-        )
-
-    if target == "AR" and delta == -1:
-        raise NotImplementedError(
-            "Aromatic-ring removal is reserved for future workflow backends "
-            "and is not supported in the current scaffold-retaining implementation."
-        )
-
-    if (target, delta) not in _SUPPORTED:
-        raise ValueError(
-            f"Unsupported (target, delta) = ({target!r}, {delta}). "
-            f"Supported combinations: {sorted(_SUPPORTED)}."
-        )
-
-    target_idx = _DESC_INDEX[target]
-
-    if random_seed is not None:
-        random.seed(random_seed)
-
-    # ── scaffold and R-group extraction ──────────────────────────────────────
-    parent_mol, scaffold_mol, core = make_murcko_core_with_rlabels(
-        parent_smiles, max_cuts=max_cuts
-    )
-    core_smiles         = Chem.MolToSmiles(core)
-    labels              = get_r_labels(core)
-    if not labels:
-        return []
-
-    parent_canon        = Chem.MolToSmiles(parent_mol)
-    parent_feats        = count_features(parent_mol)
-    parent_scaffold_smi = Chem.MolToSmiles(scaffold_mol)
-    original_rgroups    = get_original_rgroups(parent_smiles, core)
-
-    if shuffle_sites:
-        labels = random.sample(labels, len(labels))
-
-    # ── candidate generation and validation ───────────────────────────────────
-    all_candidates: list[dict] = []
-    seen: set[str] = set()
-
-    for label in labels:
-        site = f"R{label}"
-        current_rgroup = original_rgroups.get(site, "")
-
-        # Build the full list of (adapted_rgroup_smi, to_fragment_label, sort_key)
-        # to try at this site.
-        #
-        # Tier 1 — direct pool replacement:
-        #   Swap the entire R-group for each of the 25 pool entries.
-        #   This is the original behaviour.
-        #
-        # Tier 2 — sub-substitution inside the existing R-group:
-        #   Graft each pool entry onto every substitutable carbon *within*
-        #   the current R-group, producing modified R-groups such as
-        #   NCC(=O)N[*:1] → NC(c1ccc[nH]1)C(=O)N[*:1].
-        #   This allows changes *inside* a side-chain, not just at its root.
-        tier1 = [
-            (_adapt_to_site(smi, label), normalize_fragment_smiles(smi), i)
-            for i, smi in enumerate(R_GROUP_SMILES)
-        ]
-        tier2_rgroups = (
-            _rgroup_sub_substitutions(current_rgroup, R_GROUP_SMILES)
-            if current_rgroup else []
-        )
-        tier2 = [
-            (s, normalize_fragment_smiles(s), len(R_GROUP_SMILES) + i)
-            for i, s in enumerate(tier2_rgroups)
-        ]
-
-        for adapted, to_frag_label, sort_key in tier1 + tier2:
-            try:
-                rgroups   = {**original_rgroups, site: adapted}
-                gen_mol   = _build_molecule(core_smiles, rgroups)
-                gen_canon = Chem.MolToSmiles(gen_mol)
-            except Exception:
-                continue
-
-            if gen_canon == parent_canon or gen_canon in seen:
-                continue
-
-            # Scaffold retention check
-            if not gen_mol.HasSubstructMatch(scaffold_mol):
-                continue
-
-            # Whole-molecule descriptor recomputation
-            gen_feats = count_features(gen_mol)
-
-            gen_scaffold_mol = MurckoScaffold.GetScaffoldForMol(gen_mol)
-            gen_scaffold_smi = (
-                Chem.MolToSmiles(gen_scaffold_mol)
-                if gen_scaffold_mol is not None else ""
-            )
-
-            # Exact delta validation (whole molecule)
-            actual_delta = gen_feats[target_idx] - parent_feats[target_idx]
-            if actual_delta != delta:
-                continue
-
-            # Strict mode: no other descriptor may change
-            if strict and any(
-                gen_feats[i] != parent_feats[i]
-                for i in range(len(parent_feats))
-                if i != target_idx
-            ):
-                continue
-
-            seen.add(gen_canon)
-
-            collateral = _collateral_change(parent_feats, gen_feats, target_idx)
-            all_candidates.append({
-                "parent_smiles":             parent_canon,
-                "generated_smiles":          gen_canon,
-                "target_descriptor":         target,
-                "requested_delta":           delta,
-                "actual_delta":              actual_delta,
-                "site":                      site,
-                "to_fragment":               to_frag_label,
-                "parent_scaffold_smiles":    parent_scaffold_smi,
-                "generated_murcko_scaffold": gen_scaffold_smi,
-                "scaffold_preserved":        True,
-                "collateral_change":         collateral,
-                "parent_features":           parent_feats,
-                "generated_features":        gen_feats,
-                "_pool_index":               sort_key,
-            })
-
-    if not all_candidates:
-        return []
-
-    # Ranking: collateral_change ascending, then pool order
-    ranked = sorted(
-        all_candidates,
-        key=lambda c: (c["collateral_change"], c["_pool_index"]),
-    )
-    for rec in ranked:
-        rec.pop("_pool_index")
-
-    if diversity:
-        return _maxmin_select(ranked, max_candidates)
-    return ranked[:max_candidates]
+    _resolve(target, delta, mode, descriptor_changes, constraints, strict)
+    if max_candidates is not None:
+        _integer(max_candidates, "max_candidates", 0)
+    candidates = generate_candidates(parent_smiles, max_cuts=max_cuts,
+                                     shuffle_sites=shuffle_sites, random_seed=random_seed,
+                                     rgroup_pool=rgroup_pool, tiers=tiers)
+    return select_candidates(candidates, target, delta, mode, descriptor_changes=descriptor_changes,
+                             constraints=constraints, strict=strict, max_candidates=max_candidates,
+                             diversity=diversity, rank_descriptors=rank_descriptors)
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Display helper
-# ──────────────────────────────────────────────────────────────────────────────
-
-def print_proposals(results: list[dict]) -> None:
-    """Pretty-print the list returned by propose_structures()."""
+def print_proposals(results):
+    """Print the selected structures and their confirmed descriptor deltas."""
     if not results:
         print("No valid candidates found.")
         return
-    for i, rec in enumerate(results, start=1):
+    for i, r in enumerate(results, 1):
         print(f"=== Candidate {i} ===")
-        print(
-            f"target: {rec['target_descriptor']}  "
-            f"requested: {rec['requested_delta']:+d}  "
-            f"actual: {rec['actual_delta']:+d}  "
-            f"site: {rec['site']}  "
-            f"collateral: {rec['collateral_change']}"
-        )
-        print(f"to_fragment      : {rec['to_fragment']}")
-        print(f"scaffold_preserved: {rec['scaffold_preserved']}")
-        print(f"parent   : {rec['parent_smiles']}")
-        print(f"generated: {rec['generated_smiles']}")
-        print(f"features {DESCRIPTOR_NAMES}")
-        print(f"  parent   : {rec['parent_features']}")
-        print(f"  generated: {rec['generated_features']}")
-        print()
+        print(f"requested: {r['requested_changes']}  actual: {r['descriptor_deltas']}")
+        print(f"site: {r['site']}  tier: {r['tier']}  edit_size: {r['edit_size']}")
+        print(f"collateral: {r['collateral_change']}  scaffold_preserved: {r['scaffold_preserved']}")
+        print(f"to_fragment: {r['to_fragment']}")
+        print(f"parent:    {r['parent_smiles']}")
+        print(f"generated: {r['generated_smiles']}\n")
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Version
-# ──────────────────────────────────────────────────────────────────────────────
-
-from scaffold_tuner import __version__  # noqa: E402
-
-
-def get_version() -> str:
-    """Return the installed version of scaffold-tuner."""
+def get_version():
+    """Return the package version (legacy helper)."""
+    from . import __version__
     return __version__

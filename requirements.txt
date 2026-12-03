@@ -1,3 +1,2 @@
-rdkit
-pandas
-pytest>=7
+# Install from the repository root. Runtime/development dependencies: pyproject.toml.
+-e .[dev]

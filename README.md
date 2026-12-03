@@ -1,274 +1,272 @@
-# ScaffoldTuner
+# Scaffold-tuner
 
-A lightweight Python tool for proposing R-group modifications to drug-like
-molecules.  Given a parent molecule and a desired descriptor change,
-ScaffoldTuner generates candidate structures using a unified 25-entry
-R-group pool — both by replacing entire R-groups and by sub-substitution
-within existing R-groups — and retains only those where the requested
-descriptor change is confirmed by RDKit on the full molecule.
+**Descriptor-constrained molecular editing for hypothesis-driven molecular design.**
 
----
+Scaffold-tuner proposes local structural edits that achieve specified changes in
+molecular descriptors while retaining the parent Murcko scaffold as a substructure.
+It is intended to translate hypotheses from QSAR or causal-discovery analyses into
+chemical structures that can subsequently be evaluated, for example by docking.
+It neither predicts nor optimizes the docking score itself.
 
-## Features
-
-- Preserves the parent Murcko scaffold in every returned candidate
-- Uses 25 literature-informed R-groups (unified pool) in two ways:
-  whole R-group replacement and sub-substitution within existing R-groups —
-  no descriptor-specific sub-pool
-- Validates descriptor changes on the **whole molecule** with RDKit
-- `strict=True` mode: ensures only the target descriptor changes
-- Removes duplicate candidates automatically
-- Optional MaxMin diversity selection
-
----
-
-## Supported descriptor modifications
-
-| target | delta | Legacy mode string |
-|--------|-------|--------------------|
-| `HBD`  | +1    | `add_hbd`          |
-| `HBD`  | -1    | `remove_hbd`       |
-| `HBA`  | +1    | `add_hba`          |
-| `HBA`  | -1    | `remove_hba`       |
-| `AR`   | +1    | `add_ar`           |
-| `RotB` | +1    | `add_rb`           |
-| `RotB` | -1    | `remove_rb`        |
-| `HA`   | +1    | `add_ha`           |
-| `HA`   | -1    | `remove_ha`        |
-
-`AR -1` (`remove_ar`) is not supported in the current implementation.
-
----
+The method uses RDKit and a small, manually curated R-group pool. It does not
+require a trained model or a transformation database.
 
 ## Installation
 
-```bash
-# From GitHub
-pip install git+https://github.com/tesaki2019/scaffold-tuner.git
+Use Python 3.10 or later in a fresh virtual environment. This release pins
+RDKit to the tested version (2025.09.4) for reproducible molecular editing.
 
-# Local development
+```bash
 git clone https://github.com/tesaki2019/scaffold-tuner.git
 cd scaffold-tuner
-pip install -e .
+python -m venv .venv
+source .venv/bin/activate  # macOS/Linux; Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install -e '.[dev]'
+python -m pytest -q
 ```
 
-**Requirements:** Python 3.8+, RDKit, pandas
+For Anaconda users, create a fresh environment instead of installing into
+`base`:
 
 ```bash
-conda install -c conda-forge rdkit
+conda create -n scaffold-tuner python=3.11 pip -y
+conda activate scaffold-tuner
+python -m pip install -e '.[dev]'
+python -m pytest -q
 ```
 
-### Google Colab
+If `RuntimeError: bad any cast` appears in RDKit's `MurckoDecompose`, check the
+RDKit version and avoid mixing conda and pip RDKit installations in the same
+environment. This error was reported with RDKit 2026.09.3 in an Anaconda base
+environment on Apple Silicon; the exact underlying cause has not been isolated.
+Check the dependency and scaffold extraction independently:
 
-```python
-!pip install rdkit
-!pip install git+https://github.com/tesaki2019/scaffold-tuner.git
+```bash
+python -m pip check
+python -c "import rdkit; from rdkit import Chem; from rdkit.Chem.Scaffolds import MurckoScaffold; print(rdkit.__version__); print(Chem.MolToSmiles(MurckoScaffold.GetScaffoldForMol(Chem.MolFromSmiles('Cc1ccccc1'))))"
 ```
 
-> In Google Colab, packages reset when the session ends.
-> Run the installation cell at the start of each new session.
-
----
+Expected output: RDKit `2025.09.4` and `c1ccccc1`.
+For research reproducibility, record Python, RDKit and the Scaffold-tuner
+version or commit. See [VALIDATION.md](VALIDATION.md).
 
 ## Quick start
 
+Increase H-bond donors by one, while keeping H-bond acceptors unchanged:
+
 ```python
-from scaffold_tuner.scaffold_intervention import propose_structures, print_proposals
+from scaffold_tuner import propose_structures
 
-parent_smiles = "c1ccc(NC(=O)c2ccccc2)cc1"  # benzanilide
-
+parent = "CN(C)c1ccccc1"
 results = propose_structures(
-    parent_smiles,
-    target="HBA",   # descriptor to change
-    delta=1,        # +1 or -1
-    max_candidates=5,
+    parent,
+    descriptor_changes={"HBD": 1, "HBA": 0},
+    max_candidates=None,
 )
 
-print_proposals(results)
+for r in results:
+    print(r["generated_smiles"], r["descriptor_deltas"])
 ```
 
-**Example output:**
+The first candidate is N-methylaniline (`CNc1ccccc1`). Its HBD count increases by
+one; the other four supported descriptor counts are unchanged.
 
-```
-=== Candidate 1 ===
-target: HBA  requested: +1  actual: +1  site: R1  collateral: 1
-to_fragment      : [*:1]C#N
-scaffold_preserved: True
-parent   : O=C(Nc1ccccc1)c1ccccc1
-generated: N#Cc1ccc(NC(=O)c2ccccc2)cc1
-features ['NumHAcceptors', 'NumHDonors', 'NumAromaticRings', 'NumRotatableBonds', 'NumHeteroatoms']
-  parent   : (1, 1, 2, 2, 1)
-  generated: (2, 1, 2, 2, 2)
-```
-
-### Legacy mode strings
+The equivalent target-based API is:
 
 ```python
-# Equivalent to target="HBD", delta=1
-results = propose_structures(parent_smiles, mode="add_hbd", max_candidates=5)
+results = propose_structures(parent, "NumHDonors", 1,
+                             constraints={"NumHAcceptors": 0},
+                             max_candidates=None)
 ```
 
----
+All specified changes must be met exactly. Unspecified descriptors are free to
+change; use `strict=True` to fix all unspecified supported descriptors at zero.
+The default `max_candidates=10` returns only the top ten matching candidates.
+Set `max_candidates=None` to retrieve **all** matching candidates, including
+lower-ranked hypotheses that may be valuable for docking.
 
-## How it works
+### Supported descriptors
 
-```
-Parent molecule
-      ↓
-Murcko scaffold extraction + R-group decomposition
-      ↓
-Tier 1: Replace the entire existing R-group with each entry
-        from the unified pool (25 candidates per site)
-      +
-Tier 2: For eligible carbon atoms with implicit hydrogen(s)
-        within the existing R-group, substitute a carbon-bound
-        hydrogen with an entry from the unified pool
-      ↓
-Recalculate whole-molecule descriptors with RDKit
-      ↓
-Retain candidates where actual_delta == requested_delta
-      ↓
-Scaffold retention check: HasSubstructMatch(parent_scaffold)
-      ↓
-Optional strict filtering (no other descriptor may change)
-      ↓
-Rank by collateral descriptor change, then pool order
-      ↓
-Return top-N candidates
-```
+| Short name | RDKit name | Allowed delta |
+|---|---|---|
+| HBD | NumHDonors | Any integer |
+| HBA | NumHAcceptors | Any integer |
+| AR | NumAromaticRings | Nonnegative integer |
+| RotB | NumRotatableBonds | Any integer |
+| HA | NumHeteroatoms | Any integer |
 
-Descriptor validation is always performed on the **complete generated
-molecule**.  No pre-filtering based on assumed R-group properties is used.
+Deltas are changes relative to the parent, not absolute values. At least one
+requested change must be nonzero. Negative aromatic-ring changes are unsupported
+because the parent aromatic rings are part of the protected Murcko scaffold.
+Invalid requests raise an exception; a valid but unreachable request returns `[]`.
+All integer changes are subject to what can be achieved by one edit.
 
----
+## Algorithm
 
-## Unified R-group pool
+The method is intentionally a transparent **enumerate-and-filter** approach:
 
-All 25 candidate R-groups are stored in `scaffold_tuner/rgroup_pool.py`.
+1. Parse one connected parent molecule and identify the original atoms of its
+   Murcko scaffold.
+2. Enumerate single-site edits using the same pool for every descriptor task:
+   - **Tier 1:** replace an existing singly attached R-group.
+   - **Tier 2:** attach a fragment at a carbon-bound H within an existing R-group.
+   - **Tier 3:** attach a fragment at an eligible H on the scaffold itself.
+     At scaffold N/O/S-H sites, only carbon-root fragments are tried.
+3. Sanitize the edited graph; check retained parent atoms and bonds, scaffold
+   containment and assigned stereochemistry. Remove unchanged and duplicate molecules.
+4. Recalculate the five descriptors on the complete product and retain candidates
+   satisfying every requested delta.
+5. Rank by the sum of absolute unspecified descriptor changes, edit size, then
+   chirality-aware Morgan similarity to the parent (radius 2, 2048 bits), breaking
+   ties by generation order. Edit size counts the added/deleted heavy atoms and
+   bonds of the operation; it is not a minimum graph edit distance.
 
-| # | Name | SMILES |
-|---|------|--------|
-| 1  | amino          | `[*:1]N`           |
-| 2  | methylamino    | `[*:1]NC`          |
-| 3  | hydroxy        | `[*:1]O`           |
-| 4  | 3-pyrrolyl     | `[*:1]c1ccc[nH]1`  |
-| 5  | indolyl        | `[*:1]c1ccc2[nH]ccc2c1` |
-| 6  | methyl         | `[*:1]C`           |
-| 7  | ethyl          | `[*:1]CC`          |
-| 8  | fluoro         | `[*:1]F`           |
-| 9  | chloro         | `[*:1]Cl`          |
-| 10 | isopropyl      | `[*:1]C(C)C`       |
-| 11 | methoxy        | `[*:1]OC`          |
-| 12 | cyano          | `[*:1]C#N`         |
-| 13 | acetyl         | `[*:1]C(=O)C`      |
-| 14 | dimethylamino  | `[*:1]N(C)C`       |
-| 15 | methylsulfonyl | `[*:1]S(=O)(=O)C`  |
-| 16 | phenyl         | `[*:1]c1ccccc1`    |
-| 17 | pyridyl        | `[*:1]c1ccncc1`    |
-| 18 | 2-furyl        | `[*:1]c1ccco1`     |
-| 19 | 2-thienyl      | `[*:1]c1cccs1`     |
-| 20 | n-propyl       | `[*:1]CCC`         |
-| 21 | n-butyl        | `[*:1]CCCC`        |
-| 22 | methoxymethyl  | `[*:1]COC`         |
-| 23 | acetonyl       | `[*:1]CC(=O)C`     |
-| 24 | cyclopropyl    | `[*:1]C1CC1`       |
-| 25 | cyclohexyl     | `[*:1]C1CCCCC1`    |
+Scaffold containment is distinct from exact Murcko scaffold equality: adding an
+aromatic ring may change the extracted product scaffold while keeping every
+original core atom and bond. Both measures are reported. Existing specified
+stereochemistry is checked using atom correspondence rather than fixed CIP
+labels. New stereocenters or E/Z elements are left unspecified and reported.
 
-The pool is based on a manual curation of common medicinal chemistry
-R-groups.  Literature references are stored as metadata in `rgroup_pool.py`
-and are not used for candidate selection or ranking.
+## Reuse one candidate set for multiple hypotheses
 
----
+```python
+from scaffold_tuner import generate_candidates, select_candidates
 
-## Parameters
+raw, stats = generate_candidates(parent, return_stats=True)
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `parent_smiles` | str | required | SMILES of the parent molecule |
-| `target` | str | — | Descriptor: `HBD`, `HBA`, `AR`, `RotB`, `HA` |
-| `delta` | int | — | Requested change: `+1` or `-1` |
-| `mode` | str | `None` | Legacy mode string (overrides target/delta) |
-| `max_cuts` | int | `None` | Max attachment sites to edit (None = all) |
-| `max_candidates` | int | `10` | Maximum candidates to return |
-| `shuffle_sites` | bool | `False` | Randomize site evaluation order |
-| `random_seed` | int | `None` | Seed for reproducibility |
-| `strict` | bool | `False` | Only return candidates where no non-target descriptor changes |
-| `diversity` | bool | `False` | Apply MaxMin diversity selection |
-
----
-
-## Result fields
-
-Each dict in the returned list contains:
-
-| Field | Description |
-|-------|-------------|
-| `parent_smiles` | Canonical SMILES of the parent |
-| `generated_smiles` | Canonical SMILES of the candidate |
-| `target_descriptor` | e.g. `"HBA"` |
-| `requested_delta` | The delta you requested |
-| `actual_delta` | Confirmed by RDKit on the full molecule |
-| `site` | Attachment site label, e.g. `"R1"` |
-| `to_fragment` | Resulting R-group SMILES used for the candidate; this may be either a direct unified-pool replacement (Tier 1) or a Tier 2 sub-substituted R-group |
-| `parent_scaffold_smiles` | Murcko scaffold of the parent |
-| `generated_murcko_scaffold` | Murcko scaffold of the generated molecule |
-| `scaffold_preserved` | `True` if the parent scaffold is a substructure of the candidate |
-| `collateral_change` | Sum of \|Δ\| for all non-target descriptors |
-| `parent_features` | `(HBA, HBD, AR, RotB, HA)` of parent |
-| `generated_features` | `(HBA, HBD, AR, RotB, HA)` of candidate |
-
----
-
-## Current limitations
-
-- **AR -1** (`remove_ar`) is not supported.  Removing an aromatic ring
-  from a side-chain R-group typically requires modifying the scaffold,
-  which contradicts the scaffold-preservation design.
-- The unified pool contains 25 base R-groups.  Candidate structures are
-  generated by whole R-group replacement and by sub-substitution within
-  existing R-groups.
-- Molecules without scaffold attachment points (e.g. simple alkanes) return
-  an empty list.
-
----
-
-## Project structure
-
-```
-scaffold-tuner/
-├── scaffold_tuner/
-│   ├── __init__.py
-│   ├── scaffold_intervention.py   # propose_structures() and helpers
-│   └── rgroup_pool.py             # unified R-group pool (25 entries)
-├── tests/
-│   ├── conftest.py
-│   ├── test_scaffold_intervention.py
-│   └── test_rgroup_pool.py
-├── README.md
-├── requirements.txt
-├── pyproject.toml
-└── LICENSE
+for hba_delta in (0, 1):
+    hits = select_candidates(
+        raw, descriptor_changes={"HBD": 1, "HBA": hba_delta},
+        max_candidates=None,
+    )
+    print(hba_delta, len(hits))
 ```
 
----
+`generate_candidates` returns valid, unique structures **before descriptor
+filtering**. `propose_structures` uses this same engine and `select_candidates`;
+no separate implementation is needed for a benchmark. Use `tiers=(1,)` or
+`tiers=(1, 2)` for ablation against the default `(1, 2, 3)`.
 
-## Running tests
+For a fair comparison with other editing methods, apply the same descriptor and
+scaffold criteria and record edit attempts, valid unique candidates, time and
+coverage. `max_candidates` limits returned proposals, not computation. Exact
+success of the filtered proposals is by construction and is not evidence of
+superior generation efficiency.
+
+### R-group pool
+
+The default 25-entry pool and its literature metadata are defined in
+[`rgroup_pool.py`](scaffold_tuner/rgroup_pool.py). All descriptor tasks use this
+one pool. The entries are manually curated candidate substituents, not 25
+experimentally validated replacement rules. The pyrrolyl fragment's attachment is
+at C2 (the earlier "3-pyrrolyl" name was inaccurate); its SMILES is unchanged.
+
+A custom pool replaces the default pool. To extend it instead:
+
+```python
+from scaffold_tuner.rgroup_pool import R_GROUP_SMILES
+pool = (*R_GROUP_SMILES, "[*:1]C(F)(F)F")
+results = propose_structures(parent, "HBD", 1, rgroup_pool=pool)
+```
+
+Each fragment must be connected, nonradical and have one neutral, nonisotopic
+attachment dummy with a single bond to a heavy atom. Specified stereochemistry
+in custom fragments is not supported.
+
+## API reference
+
+| Function | Purpose |
+|---|---|
+| `propose_structures` | Enumerate, filter and rank candidates in one call |
+| `generate_candidates` | Enumerate without a descriptor target; optionally return counters |
+| `select_candidates` | Apply exact delta constraints and ranking to raw records |
+| `count_features` | Compute the five RDKit descriptor counts of a molecule |
+| `extract_rgroups_for_smiles` | Inspect existing singly attached R-groups (not needed for generation) |
+| `print_proposals` | Display selected proposals |
+
+Optional parameters (where applicable):
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `descriptor_changes` | None | Exact delta mapping; alternative to `target` and `delta` |
+| `constraints` | None | Additional exact deltas |
+| `strict` | False | Fix unspecified supported descriptors at delta zero |
+| `max_candidates` | 10 | Return top N matches; None = all, 0 = none |
+| `rgroup_pool` | None | Replace the default pool |
+| `tiers` | (1, 2, 3) | Nonempty subset of the three edit types |
+| `max_cuts` | None | Cap the number of selected sites (not edits); keep unselected groups |
+| `shuffle_sites`, `random_seed` | False, None | Optionally shuffle sites, using a local RNG |
+| `rank_descriptors` | None | Rank using only these unspecified descriptors; [] disables collateral ranking |
+| `diversity` | False | Optional MaxMin selection among exact hits; may favor diversity over locality |
+| `return_stats` | False | For `generate_candidates`, return `(records, counters)` |
+
+Legacy `mode` values (`add_hbd`, `remove_hbd`, `add_hba`, `remove_hba`, `add_ar`,
+`add_rb`, `remove_rb`, `add_ha`, `remove_ha`) remain available. Do not mix mode,
+target/delta and descriptor_changes. `remove_ar` is explicitly unsupported.
+
+### Results and accounting
+
+Each record is a dictionary containing:
+
+| Fields | Meaning |
+|---|---|
+| `parent_smiles`, `generated_smiles` | Canonical isomeric SMILES (atom-map annotations removed) |
+| `parent_features`, `generated_features` | Five counts in HBA, HBD, AR, RotB, HA order |
+| `descriptor_deltas` | All five changes, keyed by the short names |
+| `site`, `tier`, `edit_type` | Edit provenance |
+| `edit_atom_index`, `scaffold_anchor_index`, `removed_parent_atom_indices` | Zero-based indices in the parsed canonical parent |
+| `from_fragment`, `to_fragment`, `pool_fragment` | Original R-group (may be None), edited R-group and grafted fragment |
+| `parent_scaffold_smiles`, `generated_murcko_scaffold` | Extracted Murcko scaffolds |
+| `scaffold_preserved`, `exact_murcko_match` | Core containment/protection and exact scaffold equality, respectively |
+| `specified_stereo_preserved`, `unassigned_atom_stereo`, `unassigned_bond_stereo` | Assigned-stereo check and unresolved stereo counts |
+| `heavy_atoms_added`, `heavy_atoms_removed`, `bonds_added`, `bonds_removed`, `edit_size` | Operation size |
+| `parent_similarity`, `generation_rank`, `attempt_index` | Similarity and enumeration provenance |
+
+Selected records additionally include `requested_changes`, `effective_constraints`,
+`collateral_change`, `ranking_collateral_change` and the legacy scalar fields
+`target_descriptor`, `requested_delta`, `actual_delta`. For multiple constraints,
+use the mapping fields, not just the scalar fields.
+
+With `return_stats=True`, `attempted = rejected + unchanged + duplicate + unique_valid`.
+The stats also contain site counts, per-tier attempt/unique counts and a status.
+Duplicates are attributed to the first successful edit that generated them.
+`generation_rank` is the order of valid unique structures before selection;
+`attempt_index` is the corresponding trial index. Neither is a post-filter rank.
+
+## Limitations
+
+- Single-site edits only; no iterative optimization, R-group deletion-to-H,
+  scaffold-ring removal, or continuous-descriptor constraints (TPSA, logP, MW).
+- No candidates for an empty Murcko scaffold. Salts/mixtures, invalid molecules
+  and parents with dummy atoms are rejected. Standardize inputs separately.
+- Stereo handling is conservative; enhanced relative stereochemistry and
+  non-tetrahedral configurations are outside the supported scope. Edits that
+  remove a specified stereo element/reference or make it ambiguous can be rejected.
+  Enumerate relevant new stereoisomers separately before docking.
+- RDKit validity does not guarantee chemical stability, synthetic accessibility,
+  binding affinity or an isolated causal intervention. Other properties can change.
+- The limited fragment pool and single-site rules constrain chemical coverage.
+  No claim of superiority to CReM, MMPA or generative AI is made by this release.
+
+## Tests and reproducibility
 
 ```bash
-pip install pytest
-pytest
+python -m pytest -q
+python examples/descriptor_hypothesis.py
+python examples/check_reproduction.py /path/to/generated_smiles.csv --output audit.csv
 ```
 
----
+The last command checks old HBD+1 parent/product pairs (columns `parent_smiles`,
+`generated_smiles`). It distinguishes exact stereochemical matches, compatible
+stereochemical refinements, stereo conflicts and missing structures. Input data
+are not bundled. For a general smoke test, see `examples/check_parent_set.py`.
 
-## Citation
+See [CHANGELOG.md](CHANGELOG.md) and [VALIDATION.md](VALIDATION.md). The older
+experiment code written for v1.0.3 must be migrated to the public generation and
+selection APIs before new benchmarks are run.
 
-If you use ScaffoldTuner in your research, please cite:
+## License and citation
 
-> [manuscript in preparation]
-
----
-
-## License
-
-MIT License. See [LICENSE](LICENSE) for details.
+MIT license ([LICENSE](LICENSE)). For research use, cite the repository URL and
+exact version or commit. A manuscript is in preparation.
