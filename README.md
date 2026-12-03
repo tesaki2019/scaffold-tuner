@@ -13,6 +13,18 @@ require a trained model or a transformation database.
 
 ## Installation
 
+Python 3.10 or later is required.
+
+```bash
+pip install git+https://github.com/tesaki2019/scaffold-tuner.git
+```
+
+A fresh Python environment is recommended.
+RDKit 2025.9.4 is installed automatically.
+
+### Installation for development
+
+
 Use Python 3.10 or later in a fresh virtual environment. This release pins
 RDKit to the tested version (2025.09.4) for reproducible molecular editing.
 
